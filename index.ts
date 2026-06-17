@@ -524,6 +524,16 @@ async function initDB() {
     `;
 
     await sql`
+      CREATE TABLE IF NOT EXISTS whitelisted_countries (
+        id SERIAL PRIMARY KEY,
+        domain_id INTEGER NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+        country_code VARCHAR(16) NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(domain_id, country_code)
+      )
+    `;
+
+    await sql`
       CREATE TABLE IF NOT EXISTS access_logs (
         id SERIAL PRIMARY KEY,
         domain_id INTEGER NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
@@ -1452,7 +1462,7 @@ function getAdminHTML(currentUsername: string): string {
         </section>
 
         <section id="tab-config" class="tab-panel panel">
-          <div class="grid-2">
+          <div style="display:grid;gap:12px;grid-template-columns:repeat(3,minmax(0,1fr));">
             <div class="stack">
               <h2>添加目标链接</h2>
               <div class="field">
@@ -1466,20 +1476,34 @@ function getAdminHTML(currentUsername: string): string {
               <button class="btn-primary" id="add-link-btn">添加链接</button>
             </div>
             <div class="stack">
-              <h2>允许国家（域名全局）</h2>
-              <p class="desc">对当前入口域名全局生效，影响该域名下所有子链接。</p>
+              <h2>白名单国家（优先级最高）</h2>
+              <p class="desc">设置后只有白名单内的国家可访问，优先于黑名单。默认包含 HK、MO、TW。</p>
+              <div class="field">
+                <label for="whitelist-country-search">国家/地区（可搜索）</label>
+                <input id="whitelist-country-search" placeholder="输入国家名或代码，如 香港 / HK">
+                <select id="whitelist-country-code" size="8"></select>
+                <div id="whitelist-country-picker-summary" class="small"></div>
+              </div>
+              <button class="btn-primary" id="add-whitelist-country-btn">添加白名单国家</button>
+              <div id="whitelist-country-message" class="message"></div>
+              <div id="whitelist-countries-list" class="chip-list"></div>
+            </div>
+            <div class="stack">
+              <h2>黑名单国家（无白名单时生效）</h2>
+              <p class="desc">仅在未设置白名单时生效，阻止黑名单内的国家访问。</p>
               <div class="field">
                 <label for="country-search">国家/地区（可搜索）</label>
                 <input id="country-search" placeholder="输入国家名或代码，如 巴拿马 / PA">
                 <select id="country-code" size="8"></select>
                 <div id="country-picker-summary" class="small"></div>
               </div>
-              <button class="btn-warning" id="add-country-btn">添加允许国家</button>
+              <button class="btn-warning" id="add-country-btn">添加黑名单国家</button>
               <div id="country-message" class="message"></div>
               <div id="countries-list" class="chip-list"></div>
             </div>
           </div>
         </section>
+
 
         <section id="tab-analytics" class="tab-panel panel">
           <div class="kpi-grid">
@@ -1540,8 +1564,10 @@ function getAdminHTML(currentUsername: string): string {
       links: [],
       assignments: [],
       logs: [],
-      countries: []
+      countries: [],
+      whitelistedCountries: []
     };
+
 
     const authState = {
       apiAuthHeader: '',
@@ -1694,8 +1720,10 @@ function getAdminHTML(currentUsername: string): string {
       }
       setMessage('link-message', '请先选择入口域名', 'error');
       setMessage('country-message', '请先选择入口域名', 'error');
+      setMessage('whitelist-country-message', '请先选择入口域名', 'error');
       return false;
     }
+
 
     function formatDate(value) {
       return value ? new Date(value).toLocaleString() : '-';
@@ -1962,6 +1990,81 @@ function getAdminHTML(currentUsername: string): string {
       });
     }
 
+    function getAvailableWhitelistCountryOptions() {
+      const usedCodes = new Set(
+        (state.whitelistedCountries || []).map((item) => String(item.country_code || '').trim().toUpperCase())
+      );
+      return COUNTRY_OPTIONS.filter((item) => !usedCodes.has(item.code));
+    }
+
+    function renderWhitelistCountryPicker(keyword) {
+      const searchInput = document.getElementById('whitelist-country-search');
+      const select = document.getElementById('whitelist-country-code');
+      const summary = document.getElementById('whitelist-country-picker-summary');
+      const resolvedKeyword =
+        typeof keyword === 'string' ? keyword : (searchInput ? searchInput.value : '');
+      const normalizedKeyword = normalizeCountrySearchKeyword(resolvedKeyword);
+      const previousValue = select.value;
+
+      const availableOptions = getAvailableWhitelistCountryOptions();
+      const filteredOptions = !normalizedKeyword
+        ? availableOptions
+        : availableOptions.filter((item) => {
+            const code = item.code.toUpperCase();
+            const name = item.name.toUpperCase();
+            return code.includes(normalizedKeyword) || name.includes(normalizedKeyword);
+          });
+
+      select.innerHTML = filteredOptions.map(
+        (item) => '<option value="' + item.code + '">[' + item.code + '] ' + item.name + '</option>'
+      ).join('');
+
+      if (filteredOptions.length > 0) {
+        const keepPrevious = filteredOptions.some((item) => item.code === previousValue);
+        select.value = keepPrevious ? previousValue : filteredOptions[0].code;
+      } else {
+        select.value = '';
+      }
+
+      if (summary) {
+        summary.textContent =
+          '总计 ' + COUNTRY_OPTIONS.length + '，已添加 ' + (state.whitelistedCountries || []).length + '，可选 ' + availableOptions.length;
+      }
+    }
+
+    function renderWhitelistedCountries(whitelistedCountries) {
+      const wrap = document.getElementById('whitelist-countries-list');
+      if (!whitelistedCountries.length) {
+        wrap.innerHTML = '<div class="empty">未设置白名单，黑名单规则生效。设置后只有白名单国家可访问。</div>';
+        renderWhitelistCountryPicker();
+        return;
+      }
+
+      wrap.innerHTML = whitelistedCountries.map((country) => [
+        '<span class="chip">',
+        '  ' + escapeHtml(getCountryDisplayName(country.country_code) + ' [' + String(country.country_code || '').toUpperCase() + ']'),
+        '  <button data-delete-whitelist-country="' + escapeHtml(country.country_code) + '">×</button>',
+        '</span>'
+      ].join('')).join('');
+
+      renderWhitelistCountryPicker();
+
+      wrap.querySelectorAll('[data-delete-whitelist-country]').forEach((button) => {
+        button.addEventListener('click', async () => {
+          try {
+            const countryCode = button.getAttribute('data-delete-whitelist-country');
+            await api('/api/domains/' + state.selectedDomainId + '/whitelist/' + encodeURIComponent(countryCode), {
+              method: 'DELETE'
+            });
+            setMessage('whitelist-country-message', '已删除白名单国家', 'success');
+            await loadDomainData();
+          } catch (error) {
+            setMessage('whitelist-country-message', error.message, 'error');
+          }
+        });
+      });
+    }
+
     function renderAssignments(assignments) {
       const wrap = document.getElementById('assignments-table');
       if (!assignments.length) {
@@ -1986,6 +2089,8 @@ function getAdminHTML(currentUsername: string): string {
         '</tbody></table></div>'
       ].join('');
     }
+
+
 
     function renderLogs(logs) {
       const wrap = document.getElementById('logs-table');
@@ -2113,32 +2218,37 @@ function getAdminHTML(currentUsername: string): string {
         state.assignments = [];
         state.logs = [];
         state.countries = [];
+        state.whitelistedCountries = [];
         state.selectedLinkTrendId = null;
         renderLinks([]);
         renderAssignments([]);
         renderLogs([]);
         renderCountries([]);
+        renderWhitelistedCountries([]);
         renderAnalytics();
         renderLinkDayTrendPanel();
         return;
       }
 
-      const [links, assignments, logs, countries] = await Promise.all([
+      const [links, assignments, logs, countries, whitelistedCountries] = await Promise.all([
         api('/api/links?domain_id=' + state.selectedDomainId + '&range=' + encodeURIComponent(state.linkRange)),
         api('/api/assignments?domain_id=' + state.selectedDomainId),
         api('/api/access-logs?domain_id=' + state.selectedDomainId),
-        api('/api/blocked-countries?domain_id=' + state.selectedDomainId)
+        api('/api/blocked-countries?domain_id=' + state.selectedDomainId),
+        api('/api/domains/' + state.selectedDomainId + '/whitelist')
       ]);
 
       state.links = links;
       state.assignments = assignments;
       state.logs = logs;
       state.countries = countries;
+      state.whitelistedCountries = whitelistedCountries;
 
       renderLinks(links);
       renderAssignments(assignments);
       renderLogs(logs);
       renderCountries(countries);
+      renderWhitelistedCountries(whitelistedCountries);
       renderAnalytics();
       renderLinkDayTrendPanel();
     }
@@ -2291,6 +2401,60 @@ function getAdminHTML(currentUsername: string): string {
       await addSelectedCountry();
     });
 
+    async function addSelectedWhitelistCountry() {
+      if (!requireDomain()) {
+        return;
+      }
+
+      const input = document.getElementById('whitelist-country-code');
+      const countryCode = input.value.trim();
+      if (!countryCode) {
+        setMessage('whitelist-country-message', '没有可添加的国家，请修改搜索条件', 'error');
+        return;
+      }
+
+      try {
+        await api('/api/domains/' + state.selectedDomainId + '/whitelist', {
+          method: 'POST',
+          body: JSON.stringify({ country_code: countryCode })
+        });
+        setMessage('whitelist-country-message', '白名单国家已添加', 'success');
+        await loadDomainData();
+      } catch (error) {
+        setMessage('whitelist-country-message', error.message, 'error');
+      }
+    }
+
+    document.getElementById('add-whitelist-country-btn').addEventListener('click', async () => {
+      await addSelectedWhitelistCountry();
+    });
+
+    document.getElementById('whitelist-country-search').addEventListener('input', (event) => {
+      const target = event.target;
+      renderWhitelistCountryPicker(target && target.value ? String(target.value) : '');
+    });
+
+    document.getElementById('whitelist-country-search').addEventListener('keydown', async (event) => {
+      if (event.key !== 'Enter') {
+        return;
+      }
+      event.preventDefault();
+      await addSelectedWhitelistCountry();
+    });
+
+    document.getElementById('whitelist-country-code').addEventListener('keydown', async (event) => {
+      if (event.key !== 'Enter') {
+        return;
+      }
+      event.preventDefault();
+      await addSelectedWhitelistCountry();
+    });
+
+    document.getElementById('whitelist-country-code').addEventListener('dblclick', async () => {
+      await addSelectedWhitelistCountry();
+    });
+
+
     document.getElementById('delete-domain-btn').addEventListener('click', async () => {
       if (!state.selectedDomainId) {
         setMessage('domain-message', '没有可删除的子链接入口', 'error');
@@ -2333,6 +2497,7 @@ function getAdminHTML(currentUsername: string): string {
     document.getElementById('reload-logs-btn').addEventListener('click', () => loadDomainData().catch((error) => setMessage('link-message', error.message, 'error')));
 
     renderCountryPicker();
+    renderWhitelistCountryPicker();
     updateCurrentUserLabel();
 
     document.getElementById('switch-user-btn').addEventListener('click', async () => {
@@ -2355,6 +2520,7 @@ function getAdminHTML(currentUsername: string): string {
         setMessage('domain-message', error.message, 'error');
       }
     });
+
 
     document.getElementById('link-range').addEventListener('change', (event) => {
       const target = event.target;
@@ -2774,6 +2940,111 @@ async function handleDeleteBlockedCountry(
   return jsonResponse({ success: true });
 }
 
+async function handleListWhitelistedCountries(url: URL, sql: SqlClient, ownerUsername: string): Promise<Response> {
+  const domainId = Number(url.searchParams.get("domain_id") || url.pathname.match(/\/api\/domains\/(\d+)\/whitelist/)?.[1]);
+
+  if (!domainId) {
+    return jsonResponse({ error: "domain_id is required" }, 400);
+  }
+
+  const rows = await sql`
+    SELECT country_code, created_at
+    FROM whitelisted_countries
+    WHERE domain_id = ${domainId}
+      AND EXISTS (
+        SELECT 1 FROM domains d
+        WHERE d.id = whitelisted_countries.domain_id
+          AND d.owner_username = ${ownerUsername}
+      )
+    ORDER BY
+      CASE
+        WHEN country_code IN ('HK', 'MO', 'TW') THEN 0
+        ELSE 1
+      END,
+      country_code ASC
+  `;
+
+  return jsonResponse(rows);
+}
+
+async function handleCreateWhitelistedCountry(req: Request, domainId: number, sql: SqlClient, ownerUsername: string): Promise<Response> {
+  const body = await parseJsonBody<{ country_code?: string }>(req);
+  const countryCode = normalizeCountryCode(body.country_code || "");
+
+  if (!domainId || !countryCode) {
+    return jsonResponse({ error: "domain_id and country_code are required" }, 400);
+  }
+
+  const domain = await resolveOwnedDomain(sql, domainId, ownerUsername);
+  if (!domain) {
+    return jsonResponse({ error: "Domain not found for whitelist config" }, 404);
+  }
+
+  const existingRows = await sql`
+    SELECT id FROM whitelisted_countries
+    WHERE domain_id = ${domainId} AND country_code = ${countryCode}
+    LIMIT 1
+  `;
+
+  if (existingRows[0]) {
+    return jsonResponse({ error: "Country is already whitelisted for this domain" }, 409);
+  }
+
+  try {
+    const result = await sql`
+      INSERT INTO whitelisted_countries (domain_id, country_code)
+      VALUES (${domainId}, ${countryCode})
+      RETURNING *
+    `;
+
+    return jsonResponse(result[0], 201);
+  } catch (error) {
+    console.error("Create whitelisted country error:", error);
+    const pgError = error as { code?: string; message?: string; detail?: string };
+    if (pgError.code === "23503") {
+      return jsonResponse({ error: "Domain not found for whitelist config" }, 404);
+    }
+    if (pgError.code === "23505") {
+      return jsonResponse({ error: "Country is already whitelisted for this domain" }, 409);
+    }
+
+    return jsonResponse(
+      { error: pgError.detail || pgError.message || "Failed to add whitelisted country" },
+      400
+    );
+  }
+}
+
+async function handleDeleteWhitelistedCountry(
+  domainId: number,
+  countryCodeRaw: string,
+  sql: SqlClient,
+  ownerUsername: string
+): Promise<Response> {
+  const countryCode = normalizeCountryCode(decodeURIComponent(countryCodeRaw));
+
+  if (!domainId || !countryCode) {
+    return jsonResponse({ error: "Domain ID and country code are required" }, 400);
+  }
+
+  const domain = await resolveOwnedDomain(sql, domainId, ownerUsername);
+  if (!domain) {
+    return jsonResponse({ error: "Domain not found for whitelist config" }, 404);
+  }
+
+  const result = await sql`
+    DELETE FROM whitelisted_countries
+    WHERE domain_id = ${domainId} AND country_code = ${countryCode}
+    RETURNING id
+  `;
+
+  if (!result[0]) {
+    return jsonResponse({ error: "Whitelisted country not found" }, 404);
+  }
+
+  return jsonResponse({ success: true });
+}
+
 async function handleListAccessLogs(url: URL, sql: SqlClient, ownerUsername: string): Promise<Response> {
   const domainId = Number(url.searchParams.get("domain_id"));
 
@@ -2816,25 +3087,47 @@ async function handleRedirect(
     return jsonResponse({ error: "Domain not found" }, 404);
   }
 
-  const allowedCountries = await sql`
-    SELECT country_code FROM blocked_countries
+  const whitelistedCountries = await sql`
+    SELECT country_code FROM whitelisted_countries
     WHERE domain_id = ${domain.id}
   `;
 
-  if (allowedCountries.length > 0) {
-    const isAllowed = (allowedCountries as { country_code: string }[]).some((row) => row.country_code === countryCode);
+  if (whitelistedCountries.length > 0) {
+    const isWhitelisted = (whitelistedCountries as { country_code: string }[]).some((row) => row.country_code === countryCode);
 
-    if (!isAllowed) {
+    if (!isWhitelisted) {
       await writeAccessLog(sql, {
         domainId: domain.id,
         ipAddress: clientIP,
         countryCode,
-        eventType: "country_not_allowed",
+        eventType: "country_not_whitelisted",
         statusCode: 403,
-        detail: `Blocked by allowlist policy for ${countryCode}`,
+        detail: `Blocked by whitelist policy for ${countryCode}`,
       });
 
       return jsonResponse({ error: "Access denied from your country" }, 403);
+    }
+  } else {
+    const blockedCountries = await sql`
+      SELECT country_code FROM blocked_countries
+      WHERE domain_id = ${domain.id}
+    `;
+
+    if (blockedCountries.length > 0) {
+      const isBlocked = (blockedCountries as { country_code: string }[]).some((row) => row.country_code === countryCode);
+
+      if (isBlocked) {
+        await writeAccessLog(sql, {
+          domainId: domain.id,
+          ipAddress: clientIP,
+          countryCode,
+          eventType: "country_blocked",
+          statusCode: 403,
+          detail: `Blocked by blocklist policy for ${countryCode}`,
+        });
+
+        return jsonResponse({ error: "Access denied from your country" }, 403);
+      }
     }
   }
 
@@ -3093,14 +3386,32 @@ async function handleRequest(req: Request): Promise<Response> {
       return handleDeleteBlockedCountry(req, deleteCountryMatch[1], sql, authenticatedUser!);
     }
 
+    const whitelistDomainMatch = path.match(/^\/api\/domains\/(\d+)\/whitelist$/);
+    if (whitelistDomainMatch) {
+      const whitelistDomainId = Number(whitelistDomainMatch[1]);
+      if (method === "GET") {
+        return handleListWhitelistedCountries(url, sql, authenticatedUser!);
+      }
+      if (method === "POST") {
+        return handleCreateWhitelistedCountry(req, whitelistDomainId, sql, authenticatedUser!);
+      }
+    }
+
+    const deleteWhitelistMatch = path.match(/^\/api\/domains\/(\d+)\/whitelist\/(.+)$/);
+    if (deleteWhitelistMatch && method === "DELETE") {
+      return handleDeleteWhitelistedCountry(Number(deleteWhitelistMatch[1]), deleteWhitelistMatch[2], sql, authenticatedUser!);
+    }
+
     if (path === "/api/access-logs" && method === "GET") {
       return handleListAccessLogs(url, sql, authenticatedUser!);
     }
 
     const redirectMatch = path.match(/^\/api\/redirect\/(.+)$/);
+
     if (redirectMatch && method === "GET") {
       return handleRedirect(redirectMatch[1], req, sql, "http");
     }
+
 
     return jsonResponse({ error: "Not found" }, 404);
   } catch (error) {
