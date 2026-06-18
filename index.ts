@@ -2897,21 +2897,40 @@ async function handleRedirect(
     return jsonResponse({ error: "No links available" }, 404);
   }
 
-  const rotationRows = await sql<DomainRotationRow[]>`
+  // Read the current rotation index before incrementing so the first new IP
+  // gets link index 1, the second gets index 2, and so on (round-robin).
+  const currentRotationRows = await sql<DomainRotationRow[]>`
     INSERT INTO domain_rotations (domain_id, next_link_index)
     VALUES (${domain.id}, 1)
-    ON CONFLICT (domain_id)
-    DO UPDATE SET
-      next_link_index = CASE
-        WHEN domain_rotations.next_link_index >= ${allLinks.length} THEN 1
-        ELSE domain_rotations.next_link_index + 1
-      END,
-      updated_at = CURRENT_TIMESTAMP
+    ON CONFLICT (domain_id) DO NOTHING
     RETURNING domain_id, next_link_index, updated_at
   `;
 
-  const nextLinkIndex = rotationRows[0]?.next_link_index || 1;
-  const selectedLink = allLinks[Math.max(0, Math.min(allLinks.length - 1, nextLinkIndex - 1))]!;
+  // If the INSERT hit a conflict (row already existed), fetch the current value.
+  const currentIndex =
+    currentRotationRows[0]?.next_link_index ??
+    (
+      await sql<DomainRotationRow[]>`
+        SELECT domain_id, next_link_index, updated_at
+        FROM domain_rotations
+        WHERE domain_id = ${domain.id}
+      `
+    )[0]?.next_link_index ??
+    1;
+
+  const selectedLink = allLinks[Math.max(0, Math.min(allLinks.length - 1, currentIndex - 1))]!;
+
+  // Increment the counter for the next new IP, wrapping around when needed.
+  await sql`
+    UPDATE domain_rotations
+    SET
+      next_link_index = CASE
+        WHEN next_link_index >= ${allLinks.length} THEN 1
+        ELSE next_link_index + 1
+      END,
+      updated_at = CURRENT_TIMESTAMP
+    WHERE domain_id = ${domain.id}
+  `;
 
   await sql`
     INSERT INTO ip_assignments (domain_id, link_id, ip_address, country_code)
