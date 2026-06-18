@@ -2897,21 +2897,8 @@ async function handleRedirect(
     return jsonResponse({ error: "No links available" }, 404);
   }
 
-  const rotationRows = await sql<DomainRotationRow[]>`
-    INSERT INTO domain_rotations (domain_id, next_link_index)
-    VALUES (${domain.id}, 1)
-    ON CONFLICT (domain_id)
-    DO UPDATE SET
-      next_link_index = CASE
-        WHEN domain_rotations.next_link_index >= ${allLinks.length} THEN 1
-        ELSE domain_rotations.next_link_index + 1
-      END,
-      updated_at = CURRENT_TIMESTAMP
-    RETURNING domain_id, next_link_index, updated_at
-  `;
-
-  const nextLinkIndex = rotationRows[0]?.next_link_index || 1;
-  const selectedLink = allLinks[Math.max(0, Math.min(allLinks.length - 1, nextLinkIndex - 1))]!;
+  const randomIndex = Math.floor(Math.random() * allLinks.length);
+  const selectedLink = allLinks[randomIndex]!;
 
   await sql`
     INSERT INTO ip_assignments (domain_id, link_id, ip_address, country_code)
