@@ -221,6 +221,9 @@ const COUNTRY_OPTIONS = [
   { code: "ZM", name: "赞比亚" },
   { code: "ZW", name: "津巴布韦" },
   { code: "PS", name: "巴勒斯坦" },
+  { code: "HK", name: "香港" },
+  { code: "MO", name: "澳门" },
+  { code: "TW", name: "台湾" },
 ] as const;
 
 const COUNTRY_NAME_BY_CODE = Object.fromEntries(COUNTRY_OPTIONS.map((item) => [item.code, item.name]));
